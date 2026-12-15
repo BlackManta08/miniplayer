@@ -1,5 +1,9 @@
 using System;
 using System.IO;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Windows.Controls;
+using Status = Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -14,6 +18,84 @@ public partial class Player : Window
 {
     [STAThread]
     public static void Main() => new Application().Run(new Player());
+    readonly MenuItem preferQobuz = new() { Header = "Prefer Qobuz desktop", IsCheckable = true };
+    bool mediaKeys;
+    string qobuzTitle;
+    long nextProbe;
+
+    // This project targets win-x64. INPUT contains an aligned union sized for MOUSEINPUT.
+    [StructLayout(LayoutKind.Explicit, Size = 40)]
+    struct Input
+    {
+        [FieldOffset(0)] public uint Type;
+        [FieldOffset(8)] public ushort Key;
+        [FieldOffset(12)] public uint Flags;
+    }
+
+    [DllImport("user32.dll")]
+    static extern uint SendInput(uint count, Input[] inputs, int size);
+
+    static string ReadQobuzTitle()
+    {
+        var processes = Process.GetProcessesByName("Qobuz");
+        try
+        {
+            foreach (var process in processes)
+            {
+                try
+                {
+                    var title = process.MainWindowTitle.Trim();
+                    if (title.Length > 0) return title;
+                }
+                catch (InvalidOperationException) { } // Process exited during enumeration.
+                catch (System.ComponentModel.Win32Exception) { }
+            }
+            return processes.Length > 0 ? "Qobuz" : null;
+        }
+        finally
+        {
+            foreach (var process in processes) process.Dispose();
+        }
+    }
+
+    Session SelectSession()
+    {
+        var current = manager.GetCurrentSession();
+        if (preferQobuz.IsChecked != true && current?.GetPlaybackInfo().PlaybackStatus == Status.Playing)
+            return current;
+
+        Session paused = null;
+        foreach (var candidate in manager.GetSessions())
+        {
+            if (!candidate.SourceAppUserModelId.Contains("Qobuz", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (candidate.GetPlaybackInfo().PlaybackStatus == Status.Playing) return candidate;
+            paused ??= candidate;
+        }
+        if (preferQobuz.IsChecked || current == null) return paused;
+        return current;
+    }
+
+    bool ShowQobuz()
+    {
+        if (Environment.TickCount64 >= nextProbe)
+        {
+            qobuzTitle = ReadQobuzTitle();
+            nextProbe = Environment.TickCount64 + 1000;
+        }
+        if (qobuzTitle == null) return false;
+        Idle("Qobuz · System media keys");
+        mediaKeys = true;
+        Song.Text = qobuzTitle;
+        Song.ToolTip = qobuzTitle;
+        Artist.ToolTip = "Media keys may control another app. Right-click for source preference.";
+        Controls.IsEnabled = Previous.IsEnabled = Toggle.IsEnabled = Next.IsEnabled = true;
+        Toggle.ToolTip = "Play / pause (system media key)";
+        System.Windows.Automation.AutomationProperties.SetName(Toggle, (string)Toggle.ToolTip);
+        Symbol.Data = Geometry.Parse("M0,0L9,8L0,16Z M11,0H14V16H11Z M16,0H19V16H16Z");
+        return true;
+    }
+
     Manager manager;
     Session session;
     bool busy, playing, seekable;
@@ -24,6 +106,8 @@ public partial class Player : Window
     public Player()
     {
         InitializeComponent();
+        ContextMenu = new ContextMenu { Items = { preferQobuz } };
+        preferQobuz.Click += (_, _) => { nextProbe = 0; UpdatePlayer(); };
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
         timer.Tick += (_, _) => UpdatePlayer();
         Loaded += (_, _) => { timer.Start(); UpdatePlayer(); };
@@ -49,6 +133,7 @@ public partial class Player : Window
 
     void Idle(string hint)
     {
+        mediaKeys = false;
         session = null;
         key = null;
         refresh = default;
@@ -68,7 +153,10 @@ public partial class Player : Window
         try
         {
             manager ??= await Manager.RequestAsync();
-            var current = manager.GetCurrentSession();
+            var current = SelectSession();
+            if (current == null && ShowQobuz()) return;
+            current ??= manager.GetCurrentSession();
+            mediaKeys = false;
             if (current == null) { Idle("Play music to begin"); return; }
             if (session?.SourceAppUserModelId != current.SourceAppUserModelId) refresh = default;
             session = current;
@@ -121,6 +209,21 @@ public partial class Player : Window
 
     async void Command(object sender, RoutedEventArgs e)
     {
+        if (mediaKeys)
+        {
+            if (ReadQobuzTitle() == null) { nextProbe = 0; UpdatePlayer(); return; }
+            // VK_MEDIA_PREV_TRACK, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE
+            ushort keyCode = (ushort)(sender == Previous ? 0xB1 : sender == Next ? 0xB0 : 0xB3);
+            var inputs = new[]
+            {
+                new Input { Type = 1, Key = keyCode, Flags = 1 }, // extended key
+                new Input { Type = 1, Key = keyCode, Flags = 3 }  // extended key up
+            };
+            if (SendInput(2, inputs, Marshal.SizeOf<Input>()) != 2)
+                MessageBox.Show(this, "Windows blocked the media key.", "Lilt");
+            nextProbe = 0;
+            return;
+        }
         var s = session;
         if (s == null) return;
         try
