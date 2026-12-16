@@ -1,13 +1,11 @@
 using System;
-using System.IO;
-using System.Diagnostics;
+using System.Threading.Tasks;
 using System.Runtime.InteropServices;
 using System.Windows.Controls;
 using Status = Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
-using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Windows.Media.Control;
 using Manager = Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager;
@@ -20,8 +18,7 @@ public partial class Player : Window
     public static void Main() => new Application().Run(new Player());
     readonly MenuItem preferQobuz = new() { Header = "Prefer Qobuz desktop", IsCheckable = true };
     bool mediaKeys;
-    string qobuzTitle;
-    long nextProbe;
+    long nextProbe, lastAdvance;
 
     // This project targets win-x64. INPUT contains an aligned union sized for MOUSEINPUT.
     [StructLayout(LayoutKind.Explicit, Size = 40)]
@@ -34,29 +31,6 @@ public partial class Player : Window
 
     [DllImport("user32.dll")]
     static extern uint SendInput(uint count, Input[] inputs, int size);
-
-    static string ReadQobuzTitle()
-    {
-        var processes = Process.GetProcessesByName("Qobuz");
-        try
-        {
-            foreach (var process in processes)
-            {
-                try
-                {
-                    var title = process.MainWindowTitle.Trim();
-                    if (title.Length > 0) return title;
-                }
-                catch (InvalidOperationException) { } // Process exited during enumeration.
-                catch (System.ComponentModel.Win32Exception) { }
-            }
-            return processes.Length > 0 ? "Qobuz" : null;
-        }
-        finally
-        {
-            foreach (var process in processes) process.Dispose();
-        }
-    }
 
     Session SelectSession()
     {
@@ -76,31 +50,86 @@ public partial class Player : Window
         return current;
     }
 
-    bool ShowQobuz()
+    Qobuz.Snapshot desktop;
+    bool dragging, acting;
+    double lastPosition;
+    string dragTitle;
+    Session dragSession;
+
+    void SetPlaying(bool value)
+    {
+        playing = value;
+        Toggle.ToolTip = playing ? "Pause" : "Play";
+        System.Windows.Automation.AutomationProperties.SetName(Toggle, (string)Toggle.ToolTip);
+        Symbol.Data = Geometry.Parse(playing ? "M0,0H5V16H0Z M9,0H14V16H9Z" : "M1,0L14,8L1,16Z");
+    }
+
+    async Task<bool> ShowQobuz()
     {
         if (Environment.TickCount64 >= nextProbe)
         {
-            qobuzTitle = ReadQobuzTitle();
-            nextProbe = Environment.TickCount64 + 1000;
+            var previous = desktop;
+            desktop = await Task.Run(() => Qobuz.Read());
+            if (desktop != null && desktop.Playing == null)
+            {
+                // Some players expose the clock but give the toggle a static label.
+                var now = Environment.TickCount64;
+                if (previous?.Title != desktop.Title || !mediaKeys)
+                    lastAdvance = now;
+                else if (previous.Position != desktop.Position || previous.Fraction != desktop.Fraction)
+                {
+                    lastAdvance = now;
+                    SetPlaying(true);
+                }
+                else if ((desktop.Duration > 0 || desktop.Fraction.HasValue) && now - lastAdvance > 2200)
+                    SetPlaying(false);
+            }
+            nextProbe = Environment.TickCount64 + 450;
         }
-        if (qobuzTitle == null) return false;
-        Idle("Qobuz · System media keys");
+        var q = desktop;
+        if (q == null) return false;
+        bool changed = !mediaKeys || Song.Text != q.Title;
+        session = null;
+        refresh = default;
         mediaKeys = true;
-        Song.Text = qobuzTitle;
-        Song.ToolTip = qobuzTitle;
-        Artist.ToolTip = "Media keys may control another app. Right-click for source preference.";
+        Song.Text = q.Title;
+        Song.ToolTip = q.Title;
+        Artist.Text = q.Seekable ? "Qobuz" : "Qobuz · System media keys";
+        Artist.ToolTip = Rail.ToolTip = q.Details;
         Controls.IsEnabled = Previous.IsEnabled = Toggle.IsEnabled = Next.IsEnabled = true;
-        Toggle.ToolTip = "Play / pause (system media key)";
-        System.Windows.Automation.AutomationProperties.SetName(Toggle, (string)Toggle.ToolTip);
-        Symbol.Data = Geometry.Parse("M0,0L9,8L0,16Z M11,0H14V16H11Z M16,0H19V16H16Z");
+        SetPlaying(q.Playing ?? (changed || playing));
+        Favorite.Visibility = q.Favorite.HasValue ? Visibility.Visible : Visibility.Collapsed;
+        Favorite.IsEnabled = q.Favorite == false && !acting;
+        Favorite.Content = q.Favorite == true ? "♥" : "♡";
+        Favorite.ToolTip = q.Favorite == true ? "Already in Qobuz favorites" : "Add to Qobuz favorites";
+        System.Windows.Automation.AutomationProperties.SetName(Favorite, (string)Favorite.ToolTip);
+        length = q.Duration;
+        Timeline(q.Position, q.Seekable, q.Fraction);
         return true;
     }
+
+    async Task DesktopAction(double? seek = null)
+    {
+        if (acting || !mediaKeys || desktop == null) return;
+        acting = true;
+        Favorite.IsEnabled = false;
+        string title = desktop.Title;
+        try { await Task.Run(() => Qobuz.Read(title, seek, add: seek == null)); }
+        catch (Exception) { Artist.Text = "Qobuz unavailable"; }
+        finally
+        {
+            acting = false;
+            nextProbe = 0;
+            UpdatePlayer();
+        }
+    }
+
+    async void AddFavorite(object sender, RoutedEventArgs e) => await DesktopAction();
 
     Manager manager;
     Session session;
     bool busy, playing, seekable;
     double start, length;
-    string key;
     DateTime refresh;
 
     public Player()
@@ -121,12 +150,14 @@ public partial class Player : Window
     void Quit(object sender, RoutedEventArgs e) => Close();
     static string Clock(double seconds) => $"{(int)(seconds/60)}:{(int)(seconds%60):00}";
 
-    void Timeline(double position, bool enabled)
+    void Timeline(double position, bool enabled, double? fraction = null)
     {
-        seekable = enabled && length > 0;
+        seekable = enabled && (length > 0 || fraction.HasValue);
+        lastPosition = position;
+        if (dragging) return;
         Rail.Cursor = seekable ? Cursors.Hand : Cursors.Arrow;
         position = Math.Clamp(position, 0, Math.Max(0, length));
-        Progress.Width = length > 0 ? Rail.Width * position / length : 0;
+        Progress.Width = Rail.Width * (fraction ?? (length > 0 ? position / length : 0));
         Elapsed.Text = length > 0 ? Clock(position) : "--:--";
         Duration.Text = length > 0 ? Clock(length) : "--:--";
     }
@@ -135,9 +166,9 @@ public partial class Player : Window
     {
         mediaKeys = false;
         session = null;
-        key = null;
+        Favorite.Visibility = Visibility.Collapsed;
         refresh = default;
-        Art.Source = null;
+        Rail.ToolTip = null;
         Controls.IsEnabled = false;
         Song.Text = "Lilt";
         Artist.Text = hint;
@@ -148,14 +179,16 @@ public partial class Player : Window
 
     async void UpdatePlayer()
     {
-        if (busy) return;
+        if (busy || acting || dragging) return;
         busy = true;
         try
         {
             manager ??= await Manager.RequestAsync();
             var current = SelectSession();
-            if (current == null && ShowQobuz()) return;
+            if (current == null && await ShowQobuz()) return;
             current ??= manager.GetCurrentSession();
+            Favorite.Visibility = Visibility.Collapsed;
+            Rail.ToolTip = null;
             mediaKeys = false;
             if (current == null) { Idle("Play music to begin"); return; }
             if (session?.SourceAppUserModelId != current.SourceAppUserModelId) refresh = default;
@@ -167,9 +200,7 @@ public partial class Player : Window
             Toggle.IsEnabled = c.IsPlayPauseToggleEnabled || (playing ? c.IsPauseEnabled : c.IsPlayEnabled);
             Previous.IsEnabled = c.IsPreviousEnabled;
             Next.IsEnabled = c.IsNextEnabled;
-            Toggle.ToolTip = playing ? "Pause" : "Play";
-            System.Windows.Automation.AutomationProperties.SetName(Toggle, (string)Toggle.ToolTip);
-            Symbol.Data = Geometry.Parse(playing ? "M0,0H5V16H0Z M9,0H14V16H9Z" : "M1,0L14,8L1,16Z");
+            SetPlaying(playing);
             var t = current.GetTimelineProperties();
             start = t.StartTime.TotalSeconds;
             length = (t.EndTime - t.StartTime).TotalSeconds;
@@ -184,24 +215,6 @@ public partial class Player : Window
             Artist.Text = string.IsNullOrWhiteSpace(media.Artist) ? media.AlbumTitle : media.Artist;
             Song.ToolTip = Song.Text;
             Artist.ToolTip = Artist.Text;
-            var id = string.Join("\n", current.SourceAppUserModelId, media.Title, media.Artist, media.AlbumTitle);
-            if (id == key) return;
-            Art.Source = null;
-            if (media.Thumbnail == null) return;
-            try
-            {
-                using var stream = await media.Thumbnail.OpenReadAsync();
-                using var input = stream.AsStreamForRead();
-                var bitmap = new BitmapImage();
-                bitmap.BeginInit();
-                bitmap.CacheOption = BitmapCacheOption.OnLoad;
-                bitmap.DecodePixelWidth = 200;
-                bitmap.StreamSource = input;
-                bitmap.EndInit();
-                Art.Source = bitmap;
-                key = id;
-            }
-            catch (Exception) { /* Keep the music glyph for unsupported artwork. */ }
         }
         catch (Exception) { manager = null; Idle("Reconnecting…"); }
         finally { busy = false; }
@@ -211,7 +224,7 @@ public partial class Player : Window
     {
         if (mediaKeys)
         {
-            if (ReadQobuzTitle() == null) { nextProbe = 0; UpdatePlayer(); return; }
+            if (acting || desktop == null) return;
             // VK_MEDIA_PREV_TRACK, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE
             ushort keyCode = (ushort)(sender == Previous ? 0xB1 : sender == Next ? 0xB0 : 0xB3);
             var inputs = new[]
@@ -221,6 +234,11 @@ public partial class Player : Window
             };
             if (SendInput(2, inputs, Marshal.SizeOf<Input>()) != 2)
                 MessageBox.Show(this, "Windows blocked the media key.", "Lilt");
+            else if (sender == Toggle && desktop.Playing == null)
+            {
+                lastAdvance = Environment.TickCount64;
+                SetPlaying(!playing);
+            }
             nextProbe = 0;
             return;
         }
@@ -239,11 +257,41 @@ public partial class Player : Window
         catch (Exception) { UpdatePlayer(); }
     }
 
+    double Fraction(MouseEventArgs e) => Math.Clamp(e.GetPosition(Rail).X / Rail.Width, 0, 1);
+
+    void BeginSeek(object sender, MouseButtonEventArgs e)
+    {
+        e.Handled = true;
+        if (!seekable || acting || !Rail.CaptureMouse()) return;
+        dragging = true;
+        dragTitle = Song.Text;
+        dragSession = session;
+        PreviewSeek(sender, e);
+    }
+
+    void PreviewSeek(object sender, MouseEventArgs e)
+    {
+        if (!dragging) return;
+        Progress.Width = Rail.Width * Fraction(e);
+        if (length > 0) Elapsed.Text = Clock(length * Fraction(e));
+    }
+
+    void EndSeek(object sender, MouseEventArgs e)
+    {
+        dragging = false;
+        Timeline(lastPosition, seekable, mediaKeys ? desktop?.Fraction : null);
+    }
+
     async void Seek(object sender, MouseButtonEventArgs e)
     {
-        if (!seekable || session == null) return;
+        if (!dragging) return;
         e.Handled = true;
-        var target = start + length * Math.Clamp(e.GetPosition(Rail).X / Rail.Width, 0, 1);
+        double fraction = Fraction(e);
+        Rail.ReleaseMouseCapture();
+        if (!seekable || dragTitle != Song.Text || dragSession != session) return;
+        if (mediaKeys) { await DesktopAction(fraction); return; }
+        if (session == null) return;
+        var target = start + length * fraction;
         try { await session.TryChangePlaybackPositionAsync(TimeSpan.FromSeconds(target).Ticks); }
         catch (Exception) { UpdatePlayer(); }
     }
