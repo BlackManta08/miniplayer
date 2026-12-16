@@ -1,6 +1,6 @@
-#Lilt#
+# Lilt
 
-Run Lilt.exe on x64 Windows 10 version 2004 or later, including Windows 11. Start playback in an app that shares its media session with Windows. Lilt follows the current Windows session, which may include a browser video. Drag the title or artwork to move the player. Hover over clipped titles for the full text. Click the progress bar to seek when available. Dashes indicate an unknown duration. Closing Lilt leaves the music playing.
+Run Lilt.exe on x64 Windows 10 version 2004 or later, including Windows 11. Start playback in an app that shares its media session with Windows. Lilt follows the current Windows session, which may include a browser video. Drag the title to move the player. Hover over clipped titles for the full text. Click or drag the progress bar to seek when available. Dashes indicate an unknown duration. Closing Lilt leaves the music playing.
 
 Build with the .NET 8 SDK using dotnet publish -c Release. The self-contained executable is in bin/Release/net8.0-windows10.0.19041.0/win-x64/publish.
 
@@ -10,4 +10,10 @@ Lilt keeps an actively playing Windows session. If the current session is paused
 
 Right-click Lilt and check **Prefer Qobuz desktop** if another app stays selected. This preference lasts until you uncheck it or close Lilt. A Qobuz Windows session takes priority over the window fallback.
 
-In **System media keys** mode, Qobuz may show only its app name. Artwork, playback state, timing and seeking are unavailable. Play/pause, previous and next work only if Qobuz responds to keyboard media keys. Another app can receive them. Close competing players when testing. Bluetooth Tweaker can stay enabled for the first test. Compare a physical keyboard media key with the same Lilt button to check routing.
+Keep Qobuz open in a restored window (it can sit behind other apps). Lilt checks Windows UI Automation for English playback controls in the bottom player. Hover over the progress bar to see which controls were detected.
+
+- Click or drag to seek when Qobuz exposes a writable timeline. A read-only clock can show progress without allowing seeking. Some normalized sliders support seeking without reporting a duration.
+- The center button shows Pause while playing and Play while paused. Lilt reads the Qobuz button label or infers playback from clock movement. Without either signal it assumes playback initially and follows clicks in Lilt. External changes may leave that estimate out of sync.
+- An outline heart adds the track through Qobuz. A filled heart is disabled to prevent accidental removal. Lilt hides the heart unless it recognizes a single accessible favorite action aligned with the Qobuz transport controls. This feature applies to desktop fallback mode only.
+
+Previous, play/pause and next still send system media keys in desktop mode. Another player may receive them. If Qobuz hides its controls when minimized or exposes no compatible accessibility controls, restore its window. Bluetooth Tweaker settings are unchanged.
