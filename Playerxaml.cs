@@ -17,7 +17,26 @@ public partial class Player : Window
     [STAThread]
     public static void Main() => new Application().Run(new Player());
     readonly MenuItem preferQobuz = new() { Header = "Prefer Qobuz desktop", IsCheckable = true };
+    QobuzMap map = QobuzMap.Load();
     bool mediaKeys;
+
+    async Task Configure()
+    {
+        if (acting || desktop == null || !mediaKeys) return;
+        acting = true;
+        try
+        {
+            var result = await QobuzMap.Setup(this, desktop.Title);
+            if (result != null)
+            {
+                QobuzMap.Save(result);
+                map = result;
+                preferQobuz.IsChecked = true;
+            }
+        }
+        catch (Exception ex) { MessageBox.Show(this, ex.Message, "Qobuz setup"); }
+        finally { acting = false; nextProbe = 0; UpdatePlayer(); }
+    }
     long nextProbe, lastAdvance;
 
     // This project targets win-x64. INPUT contains an aligned union sized for MOUSEINPUT.
@@ -70,6 +89,14 @@ public partial class Player : Window
         {
             var previous = desktop;
             desktop = await Task.Run(() => Qobuz.Read());
+            if (desktop != null && map != null)
+            {
+                var title = desktop.Title;
+                var saved = map;
+                var fraction = await Task.Run(() => saved.Progress(title));
+                if (fraction.HasValue)
+                    desktop = desktop with { Fraction = fraction, Position = fraction.Value * desktop.Duration };
+            }
             if (desktop != null && desktop.Playing == null)
             {
                 // Some players expose the clock but give the toggle a static label.
@@ -94,17 +121,19 @@ public partial class Player : Window
         mediaKeys = true;
         Song.Text = q.Title;
         Song.ToolTip = q.Title;
-        Artist.Text = q.Seekable ? "Qobuz" : "Qobuz · System media keys";
-        Artist.ToolTip = Rail.ToolTip = q.Details;
+        Artist.Text = map != null ? "Qobuz · Mapped controls" : q.Seekable ? "Qobuz" : "Qobuz · System media keys";
+        Artist.ToolTip = Rail.ToolTip = map != null ? "Click or drag to seek in Qobuz. Keep its bar visible for live progress."
+            : q.Details + " Right-click Lilt to set up Qobuz controls.";
         Controls.IsEnabled = Previous.IsEnabled = Toggle.IsEnabled = Next.IsEnabled = true;
         SetPlaying(q.Playing ?? (changed || playing));
-        Favorite.Visibility = q.Favorite.HasValue ? Visibility.Visible : Visibility.Collapsed;
-        Favorite.IsEnabled = q.Favorite == false && !acting;
+        Favorite.Visibility = Visibility.Visible;
+        Favorite.IsEnabled = q.Favorite != true && !acting;
         Favorite.Content = q.Favorite == true ? "♥" : "♡";
-        Favorite.ToolTip = q.Favorite == true ? "Already in Qobuz favorites" : "Add to Qobuz favorites";
+        Favorite.ToolTip = map == null && q.Favorite == null ? "Set up Qobuz controls" :
+            q.Favorite == true ? "Already in Qobuz favorites" : "Add to Qobuz favorites";
         System.Windows.Automation.AutomationProperties.SetName(Favorite, (string)Favorite.ToolTip);
         length = q.Duration;
-        Timeline(q.Position, q.Seekable, q.Fraction);
+        Timeline(q.Position, q.Seekable || map != null, q.Fraction);
         return true;
     }
 
@@ -114,8 +143,12 @@ public partial class Player : Window
         acting = true;
         Favorite.IsEnabled = false;
         string title = desktop.Title;
-        try { await Task.Run(() => Qobuz.Read(title, seek, add: seek == null)); }
-        catch (Exception) { Artist.Text = "Qobuz unavailable"; }
+        try
+        {
+            if (map != null) await map.Click(title, seek);
+            else await Task.Run(() => Qobuz.Read(title, seek, add: seek == null));
+        }
+        catch (Exception ex) { MessageBox.Show(this, ex.Message, "Qobuz controls"); }
         finally
         {
             acting = false;
@@ -124,7 +157,11 @@ public partial class Player : Window
         }
     }
 
-    async void AddFavorite(object sender, RoutedEventArgs e) => await DesktopAction();
+    async void AddFavorite(object sender, RoutedEventArgs e)
+    {
+        if (desktop?.Favorite == null && map == null) await Configure();
+        else await DesktopAction();
+    }
 
     Manager manager;
     Session session;
@@ -135,7 +172,20 @@ public partial class Player : Window
     public Player()
     {
         InitializeComponent();
-        ContextMenu = new ContextMenu { Items = { preferQobuz } };
+        var setup = new MenuItem { Header = "Set up Qobuz controls…" };
+        var forget = new MenuItem { Header = "Forget Qobuz controls" };
+        setup.Click += async (_, _) => await Configure();
+        forget.Click += (_, _) =>
+        {
+            try { QobuzMap.Save(null); map = null; nextProbe = 0; }
+            catch (Exception ex) { MessageBox.Show(this, ex.Message, "Lilt"); }
+        };
+        ContextMenu = new ContextMenu { Items = { preferQobuz, setup, forget } };
+        ContextMenu.Opened += (_, _) =>
+        {
+            setup.IsEnabled = mediaKeys && !acting;
+            forget.IsEnabled = map != null && !acting;
+        };
         preferQobuz.Click += (_, _) => { nextProbe = 0; UpdatePlayer(); };
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
         timer.Tick += (_, _) => UpdatePlayer();
@@ -152,7 +202,7 @@ public partial class Player : Window
 
     void Timeline(double position, bool enabled, double? fraction = null)
     {
-        seekable = enabled && (length > 0 || fraction.HasValue);
+        seekable = enabled && (length > 0 || fraction.HasValue || (mediaKeys && map != null));
         lastPosition = position;
         if (dragging) return;
         Rail.Cursor = seekable ? Cursors.Hand : Cursors.Arrow;
@@ -262,6 +312,7 @@ public partial class Player : Window
     void BeginSeek(object sender, MouseButtonEventArgs e)
     {
         e.Handled = true;
+        if (!seekable && mediaKeys && map == null) { _ = Configure(); return; }
         if (!seekable || acting || !Rail.CaptureMouse()) return;
         dragging = true;
         dragTitle = Song.Text;
